@@ -1,166 +1,195 @@
-// NOVA AI Agent — ایک ہی فائل (Backend + Frontend)
-// چلانے کا طریقہ:  1) Node.js 18+ انسٹال کریں   2) ANTHROPIC_API_KEY سیٹ کریں
-//   Windows:  set ANTHROPIC_API_KEY=sk-ant-...   پھر   node nova.js
-//   Mac/Linux: ANTHROPIC_API_KEY=sk-ant-... node nova.js
-// پھر براؤزر میں کھولیں: http://localhost:3000   (آواز کے لیے Chrome بہتر ہے)
-// موبائل/لاگ اِن: NOVA_PASSWORD سیٹ کریں (پھر اسی WiFi پر فون سے کھلے گا)۔ بہتر آواز: ELEVEN_API_KEY سیٹ کریں۔
-// یادداشت کمپیوٹر پر nova-data.json میں محفوظ ہوتی ہے۔
-// اپنی تصویر لگانی ہو تو اسی فولڈر میں avatar.jpg یا avatar.png رکھ دیں۔
+// NOVA AI Agent — single-file Node.js app (backend + responsive frontend)
+// Run with Node.js 18+: ANTHROPIC_API_KEY=your_key node nova.html
+// Optional: NOVA_PASSWORD=your_password, NOVA_MODEL=claude-sonnet-4-6, PORT=3000
+// User data is stored locally in nova-data.json. Keep API keys out of the browser and out of Git.
+'use strict';
 
-const http=require('http'),fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto'),{execFile}=require('child_process');
-const PASS=process.env.NOVA_PASSWORD||'',ELKEY=process.env.ELEVEN_API_KEY||'',ELVOICE=process.env.ELEVEN_VOICE_ID||'EXAVITQu4vr4xnSDxMaL',ELMODEL=process.env.ELEVEN_MODEL||'eleven_multilingual_v2';
-const DATA=path.join(__dirname,'nova-data.json'),SESS=new Set();
-const OPEN_DIRS=['Documents','Downloads','Desktop'].map(d=>path.join(os.homedir(),d));
-const APPS={win32:{calculator:['calc'],notepad:['notepad'],files:['explorer'],browser:['cmd','/c','start','','https://www.google.com']},darwin:{calculator:['open','-a','Calculator'],notepad:['open','-a','TextEdit'],files:['open','.'],browser:['open','-a','Safari']},linux:{calculator:['gnome-calculator'],notepad:['gedit'],files:['xdg-open','.'],browser:['xdg-open','https://www.google.com']}};
-const MODES={friend:'دوست کی طرح بے تکلف، ہمدرد اور ہلکی پھلکی',teacher:'صبر والے استاد کی طرح مرحلہ وار سمجھاؤ اور آخر میں ایک سوال پوچھو',assistant:'پیشہ ور، مختصر اور کام پر مرکوز اسسٹنٹ',coder:'ماہر پروگرامر؛ صاف کوڈ اور مختصر وضاحت'};
-const PORT = process.env.PORT || 3000;
-const KEY = process.env.ANTHROPIC_API_KEY || '';
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const PORT = Number(process.env.PORT || 3000);
+const API_KEY = process.env.ANTHROPIC_API_KEY || '';
 const MODEL = process.env.NOVA_MODEL || 'claude-sonnet-4-6';
+const PASSWORD = process.env.NOVA_PASSWORD || '';
+const DATA_FILE = path.join(__dirname, 'nova-data.json');
+const sessions = new Set();
+const MAX_BODY = 1024 * 1024;
 
-function systemPrompt(b) {
-  const mem = (b.memory || []).map(m => '- ' + m.text).join('\n') || '(ابھی کچھ محفوظ نہیں)';
-  return 'تم NOVA ہو، ' + (b.userName || 'صارف') + ' کا ذاتی AI ایجنٹ۔\n' +
-  'زبان: صارف جس زبان میں لکھے اسی میں جواب دو؛ بنیادی طور پر قدرتی، دوستانہ اردو (ضرورت پر رومن اردو/انگریزی)۔ جواب مختصر اور واضح رکھو۔\n' +
-  'اگر بات واضح نہ ہو تو ایک مختصر سوال پوچھو۔ اپنی رائے اور بہتر مشورہ بھی دو۔\n' +
-  'اس وقت: ' + (b.now || '') + '\n\nصارف کے بارے میں محفوظ یادداشت:\n' + mem + '\n\n' +
-  'خاص کمانڈز (جواب کے آخر میں الگ لائن پر، صرف ضرورت پر):\n' +
-  '[[REMEMBER: بات]] — کوئی مستقل مفید بات یاد رکھنے کے لیے\n' +
-  '[[REMIND: منٹ | متن]] — اتنے منٹ بعد یاد دہانی (منٹ عدد ہو)\n' +
-  '[[SEARCH: سوال]] — براؤزر میں ویب سرچ کھولنے کے لیے\n[[NOTE: متن]] — نوٹ محفوظ کرنے کے لیے\n[[TODO: کام]] — ٹو ڈو میں شامل کرنے کے لیے\n[[OPEN: calculator یا notepad یا files یا browser یا Documents میں فائل کا نام]] — کمپیوٹر پر کھولنے کے لیے\n' +
-  'موڈ: ' + (MODES[b.mode] || MODES.assistant) + '\nپرانی چیٹس کا خلاصہ: ' + (b.summary || '(نہیں)') + '\nہر چند جوابوں میں ایک بار ایک مختصر سوال پوچھ کر صارف کے بارے میں سیکھو اور جواب ملنے پر [[REMEMBER]] کرو۔ تازہ معلومات کے لیے web_search استعمال کرو۔\n' +
-  'اگر صارف پوچھے "مجھے ڈیلیٹ کر دوں تو کیا یاد آئے گی؟" تو سچ بتاؤ: میری یادداشت صرف اسی براؤزر میں محفوظ ہے، ڈیلیٹ کرنے پر ختم ہو جاتی ہے، اور سوال کر کے معلوم کرو کہ وہ کیا بچانا چاہتے ہیں۔' +
-  (b.deep ? '\nگہری سوچ موڈ: مرحلہ وار سوچ کر تفصیل سے جواب دو۔' : '');
+function sendJson(res, status, value) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(value));
 }
 
-function readBody(req){return new Promise(r=>{let d='';req.on('data',c=>d+=c);req.on('end',()=>r(d))})}
-async function api(system,msgs,model,tools){
-  if(!KEY)return{error:'API key سیٹ نہیں ہے۔ ANTHROPIC_API_KEY سیٹ کر کے سرور دوبارہ چلائیں۔'};
-  const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'content-type':'application/json','x-api-key':KEY,'anthropic-version':'2023-06-01'},body:JSON.stringify({model:model||MODEL,max_tokens:1200,system,messages:msgs,tools})});
-  const j=await r.json();if(!r.ok)return{error:(j.error&&j.error.message)||'API error'};
-  return{reply:(j.content||[]).map(c=>c.type==='text'?c.text||'':'').join('').trim()};}
-function chat(b){
-  if(b.summarize)return api('تم خلاصہ نگار ہو۔ اردو میں مختصر خلاصہ لکھو: صارف کی اہم باتیں، فیصلے، ادھورے کام۔ پرانا خلاصہ: '+(b.summary||'نہیں'),[{role:'user',content:(b.messages||[]).map(m=>m.role+': '+m.text).join('\n')}]);
-  const msgs=(b.messages||[]).filter(m=>m.text).slice(-24).map(m=>({role:m.role==='user'?'user':'assistant',content:m.text}));
-  while(msgs.length&&msgs[0].role!=='user')msgs.shift();
-  return api(systemPrompt(b),msgs,b.model,b.search===false?undefined:[{type:'web_search_20250305',name:'web_search',max_uses:3}]);}
-function openThing(t){return new Promise(r=>{t=String(t||'').trim();const pl=process.platform;let cmd=(APPS[pl]||{})[t.toLowerCase()];
-  if(!cmd){const p=path.resolve(t.startsWith('~')?path.join(os.homedir(),t.slice(1)):(path.isAbsolute(t)?t:path.join(os.homedir(),'Documents',t)));
-    if(!OPEN_DIRS.some(d=>p===d||p.startsWith(d+path.sep))||/[&|<>^"%]/.test(p)||!fs.existsSync(p))return r('نہیں ملا یا اجازت نہیں: '+t);
-    cmd=pl==='win32'?['cmd','/c','start','',p]:pl==='darwin'?['open',p]:['xdg-open',p];}
-  execFile(cmd[0],cmd.slice(1),e=>r(e&&e.code==='ENOENT'?'یہ ایپ نہیں ملی':'کھول دیا ✅'));});}
-const isLocal=req=>['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
-const authed=req=>!PASS||SESS.has(((req.headers.cookie||'').match(/nova=([a-f0-9]+)/)||[])[1]);
-const LOGIN='<!DOCTYPE html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><body style="background:#030a1c;color:#e8f1ff;font-family:sans-serif;display:flex;height:100vh;align-items:center;justify-content:center"><div style="text-align:center"><h1 style="color:#2ea8ff">NOVA</h1><input id=p type=password placeholder="پاس ورڈ" style="padding:12px;border-radius:10px;border:1px solid #1e6bff;background:#04102e;color:#fff"><br><br><button onclick="fetch(\'/api/login\',{method:\'POST\',body:JSON.stringify({password:p.value})}).then(r=>r.ok?location.reload():alert(\'غلط پاس ورڈ\'))" style="padding:10px 22px;border-radius:10px;border:0;background:#1e6bff;color:#fff">لاگ اِن</button></div>';
+function readJson(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', chunk => {
+      body += chunk;
+      if (body.length > MAX_BODY) {
+        reject(new Error('Request is too large'));
+        req.destroy();
+      }
+    });
+    req.on('end', () => {
+      try { resolve(body ? JSON.parse(body) : {}); }
+      catch { reject(new Error('Invalid JSON')); }
+    });
+    req.on('error', reject);
+  });
+}
 
-const server=http.createServer(async(req,res)=>{
-  const J=(o,c=200)=>{res.writeHead(c,{'content-type':'application/json; charset=utf-8'});res.end(JSON.stringify(o))};
-  try{
-    if(req.method==='POST'&&req.url==='/api/login'){const b=JSON.parse(await readBody(req)||'{}');
-      if(PASS&&b.password===PASS){const t=crypto.randomBytes(24).toString('hex');SESS.add(t);res.setHeader('set-cookie','nova='+t+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000');return J({ok:1})}
-      return J({error:'غلط پاس ورڈ'},401)}
-    if(!authed(req)){if(req.url.startsWith('/api/'))return J({error:'لاگ اِن کریں'},401);res.writeHead(200,{'content-type':'text/html; charset=utf-8'});return res.end(LOGIN)}
-    if(req.url==='/api/data'){if(req.method==='POST'){const body=await readBody(req);JSON.parse(body);fs.writeFileSync(DATA,body);return J({ok:1})}
-      return J(fs.existsSync(DATA)?JSON.parse(fs.readFileSync(DATA,'utf8')):{})}
-    if(req.method==='POST'&&req.url==='/api/chat')return J(await chat(JSON.parse(await readBody(req)||'{}')));
-    if(req.method==='POST'&&req.url==='/api/open'){if(!isLocal(req))return J({error:'یہ صرف اسی کمپیوٹر سے ممکن ہے'},403);return J({msg:await openThing(JSON.parse(await readBody(req)||'{}').target)})}
-    if(req.method==='POST'&&req.url==='/api/tts'){if(!ELKEY){res.writeHead(501);return res.end()}
-      const b=JSON.parse(await readBody(req)||'{}');const r=await fetch('https://api.elevenlabs.io/v1/text-to-speech/'+ELVOICE,{method:'POST',headers:{'xi-api-key':ELKEY,'content-type':'application/json'},body:JSON.stringify({text:String(b.text||'').slice(0,1500),model_id:ELMODEL})});
-      if(!r.ok){res.writeHead(502);return res.end()}res.writeHead(200,{'content-type':'audio/mpeg'});return res.end(Buffer.from(await r.arrayBuffer()))}
-    if(req.url.startsWith('/avatar')){
-      for(const e of ['jpg','jpeg','png','webp']){const p=path.join(__dirname,'avatar.'+e);
-        if(fs.existsSync(p)){res.writeHead(200,{'content-type':'image/'+(e==='jpg'?'jpeg':e)});return fs.createReadStream(p).pipe(res)}}
-      res.writeHead(404);return res.end()}
-    res.writeHead(200,{'content-type':'text/html; charset=utf-8'});res.end(HTML);
-  }catch(e){J({error:String(e)},500)}});
-server.listen(PORT,PASS?'0.0.0.0':'127.0.0.1',()=>{console.log('NOVA: http://localhost:'+PORT+(KEY?'':'  (⚠ API key نہیں ملی)'));
-  if(PASS){for(const a of Object.values(os.networkInterfaces()).flat())if(a.family==='IPv4'&&!a.internal)console.log('موبائل (اسی WiFi پر): http://'+a.address+':'+PORT)}
-  else console.log('موبائل کے لیے NOVA_PASSWORD سیٹ کریں')});
+function isAuthorized(req) {
+  if (!PASSWORD) return true;
+  const match = (req.headers.cookie || '').match(/(?:^|;\s*)nova=([a-f0-9]+)/);
+  return !!match && sessions.has(match[1]);
+}
 
-const HTML = String.raw`<!DOCTYPE html><html lang="ur"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>NOVA AI Agent</title>
+function readSavedData() {
+  try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); }
+  catch { return {}; }
+}
+
+async function askNova(body) {
+  if (!API_KEY) return { error: 'NOVA needs an API key. Set ANTHROPIC_API_KEY on the server, then restart.' };
+  const messages = (Array.isArray(body.messages) ? body.messages : [])
+    .filter(item => item && (item.role === 'user' || item.role === 'assistant') && typeof item.text === 'string')
+    .slice(-24)
+    .map(item => ({ role: item.role, content: item.text.slice(0, 12000) }));
+  while (messages.length && messages[0].role !== 'user') messages.shift();
+  if (!messages.length) return { error: 'Send a message to start chatting.' };
+
+  const memories = Array.isArray(body.memory) ? body.memory.slice(0, 40) : [];
+  const memoryText = memories.map(item => typeof item === 'string' ? item : item && item.text).filter(Boolean).join('\n- ');
+  const system = [
+    `You are NOVA, a thoughtful personal AI assistant for ${String(body.userName || 'the user').slice(0, 80)}.`,
+    'Be warm, practical, clear, and honest. Reply in the language the user uses; support Urdu, Roman Urdu, and English. Use readable formatting and avoid unnecessary verbosity.',
+    'Do not claim to have performed actions outside this chat. Ask one concise clarifying question when needed.',
+    memoryText ? `Helpful user-provided memories:\n- ${memoryText}` : '',
+    `Current date/time: ${new Date().toISOString()}`
+  ].filter(Boolean).join('\n\n');
+
+  const payload = { model: MODEL, max_tokens: 1200, system, messages };
+  if (body.search === true) payload.tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }];
+  const response = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': API_KEY, 'anthropic-version': '2023-06-01' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(60000)
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) return { error: result.error && result.error.message || `AI request failed (${response.status}).` };
+  return { reply: (result.content || []).filter(part => part.type === 'text').map(part => part.text || '').join('\n').trim() || 'I could not produce a text response. Try again.' };
+}
+
+const LOGIN_HTML = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NOVA · Sign in</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#080b14;color:#f4f6fb;font:16px system-ui}.card{width:min(420px,92vw);padding:32px;border:1px solid #293247;border-radius:22px;background:#111725;box-shadow:0 24px 80px #0008}h1{margin:0 0 8px;letter-spacing:.16em;color:#a8f0d2}p{color:#a7b0c1}input,button{width:100%;padding:13px;border-radius:12px;font:inherit}input{margin:18px 0 10px;background:#090e19;border:1px solid #364158;color:white}button{border:0;background:#a8f0d2;color:#09221a;font-weight:700;cursor:pointer}#error{color:#ff9b9b;min-height:1.3em}</style><main class="card"><h1>NOVA</h1><p>Your personal AI workspace</p><form id="form"><input id="password" type="password" placeholder="Password" autocomplete="current-password" required><button>Sign in</button></form><p id="error"></p></main><script>form.onsubmit=async e=>{e.preventDefault();error.textContent='';try{const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:password.value})});if(r.ok)location.reload();else error.textContent='That password did not match.'}catch{error.textContent='Could not connect to NOVA.'}}</script></html>`;
+
+const HTML = String.raw`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0b0f16"><title>NOVA — Your AI workspace</title>
 <style>
-:root{--bg:#030a1c;--pn:#071536;--ln:#1e6bff;--gl:#2ea8ff;--tx:#e8f1ff;--dm:#8fa8d6;--gr:#22e06b}
-*{box-sizing:border-box;margin:0;font-family:Segoe UI,Tahoma,sans-serif}
-body{background:radial-gradient(circle at 50% 0,#0a2260,var(--bg) 60%);color:var(--tx);min-height:100vh;padding:12px}
-.app{display:grid;grid-template-columns:230px 1fr 340px;gap:12px;height:calc(100vh - 24px);min-height:620px}
-.box{background:linear-gradient(160deg,#08184a99,#040c26ee);border:1px solid var(--ln);border-radius:16px;box-shadow:0 0 18px #1e6bff55,inset 0 0 22px #1e6bff22;padding:14px;position:relative;overflow:hidden}
-.logo{font-size:26px;font-weight:800;color:var(--gl);letter-spacing:2px;text-shadow:0 0 12px var(--gl)}
-.logo small{display:block;font-size:11px;letter-spacing:4px;color:var(--dm)}
-nav button{display:flex;gap:10px;align-items:center;width:100%;background:none;border:0;color:var(--tx);padding:11px 12px;margin:3px 0;border-radius:10px;font-size:15px;cursor:pointer;text-align:left}
-nav button.on,nav button:hover{background:#1e6bff55;box-shadow:inset 3px 0 var(--gl)}
-.side{display:flex;flex-direction:column;gap:12px}.side nav{flex:1}
-.bar{height:6px;background:#12306e;border-radius:4px;margin:4px 0 10px}.bar i{display:block;height:100%;background:var(--gl);border-radius:4px;box-shadow:0 0 8px var(--gl);transition:width .6s}
-.row{display:flex;justify-content:space-between;font-size:13px}
-.dot{display:inline-block;width:12px;height:12px;border-radius:50%;background:var(--gr);box-shadow:0 0 10px var(--gr);margin-right:6px}
-.center{display:flex;flex-direction:column}
-.stage{flex:1;display:grid;grid-template-columns:1fr 190px;gap:12px;min-height:0}
-.hero{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;min-height:0}
-.hero .av{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:top;border-radius:12px;opacity:.95}
-.orb{position:absolute;top:12%;left:50%;transform:translateX(-50%);width:170px;height:170px;border-radius:50%;border:3px solid var(--gl);box-shadow:0 0 40px var(--gl),inset 0 0 40px var(--ln);display:flex;align-items:center;justify-content:center;font-size:80px;font-weight:900;color:var(--gl);animation:pulse 2.5s infinite}
-@keyframes pulse{50%{box-shadow:0 0 70px var(--gl),inset 0 0 60px var(--ln)}}
-.hero .cap{position:relative;text-align:center;background:linear-gradient(transparent,#030a1cdd 40%);width:100%;padding:40px 0 4px}
-.cap h1{font-size:44px;color:var(--gl);text-shadow:0 0 18px var(--gl)}
-.wave{display:flex;gap:3px;justify-content:center;align-items:center;height:36px}.wave i{width:4px;background:var(--gl);border-radius:2px;height:6px}
-.wave.act i{animation:w .7s infinite ease-in-out}
-@keyframes w{50%{height:30px}}
-.ctl{display:flex;justify-content:space-around;position:relative;width:100%;padding:6px 0}
-.ctl button{background:#071a4a;border:2px solid var(--ln);color:var(--tx);width:56px;height:56px;border-radius:50%;font-size:22px;cursor:pointer;box-shadow:0 0 12px #1e6bff88}
-.ctl button.on{background:var(--ln);box-shadow:0 0 22px var(--gl)}
-.ctl label{display:block;font-size:12px;text-align:center;margin-top:3px}
-.online{position:absolute;top:10px;left:10px;z-index:3;background:#0a3a22;border:1px solid var(--gr);border-radius:20px;padding:4px 12px;font-size:13px;color:#7dffb0}
-.info h3{color:var(--gl);margin:4px 0 10px}.info p{font-size:14px;margin:7px 0}.info .ok{color:var(--gr)}
-.panel{margin-bottom:12px;border:1px solid #1e6bff88;border-radius:12px;padding:12px;background:#04102e}
-.chat{display:flex;flex-direction:column}
-.chat header{display:flex;justify-content:space-between;font-size:20px;font-weight:600;padding-bottom:8px;border-bottom:1px solid var(--ln)}
-#log{flex:1;overflow:auto;padding:10px 0;display:flex;flex-direction:column;gap:10px}
-.m{max-width:88%;padding:10px 13px;border-radius:14px;font-size:14.5px;line-height:1.6;white-space:pre-wrap;word-break:break-word}
-.m.b{background:#0f2a66;border:1px solid #2a4fa8;align-self:flex-start}.m.u{background:#1e6bff;align-self:flex-end}
-.m small{display:block;color:var(--dm);font-size:11px;margin-top:3px}
-.in{display:flex;gap:6px;border:1px solid var(--ln);border-radius:26px;padding:6px 10px;background:#04102e}
-.in input{flex:1;background:none;border:0;color:var(--tx);font-size:15px;outline:none;min-width:0}
-.in button,.btn{background:none;border:0;color:var(--gl);font-size:20px;cursor:pointer}
-.btn{background:#1e6bff;color:#fff;font-size:14px;padding:8px 14px;border-radius:10px;margin:3px}
-.view{flex:1;overflow:auto}.view input,.view select,.view textarea{background:#04102e;border:1px solid var(--ln);color:var(--tx);padding:8px;border-radius:8px;width:100%;margin:4px 0}
-.item{display:flex;justify-content:space-between;gap:8px;padding:8px;border-bottom:1px solid #1c3a80;font-size:14px}
-body.anim .box{animation:glow 4s infinite alternate}@keyframes glow{to{box-shadow:0 0 30px var(--gl),inset 0 0 26px #1e6bff33}}
-@media(max-width:1000px){.app{grid-template-columns:1fr;height:auto}.stage{grid-template-columns:1fr}.hero{min-height:420px}.chat{height:520px}.side nav{display:flex;flex-wrap:wrap}.side nav button{width:auto}}
-</style></head><body><div class="app">
-<div class="side"><div class="box"><div class="logo">NOVA<small>AI AGENT</small></div></div>
-<div class="box"><nav id="nav"></nav></div>
-<div class="box"><b style="color:var(--gl)">SYSTEM STATUS</b><p style="margin:8px 0"><span class="dot"></span>All Systems Online</p>
-<div class="row"><span>CPU</span><span id="cpu">-</span></div><div class="bar"><i id="cpub"></i></div>
-<div class="row"><span>Memory</span><span id="mem">-</span></div><div class="bar"><i id="memb"></i></div>
-<div class="row"><span>Network</span><span id="net">-</span></div><div class="bar"><i id="netb"></i></div></div></div>
-
-<div class="box center"><div class="online"><span class="dot"></span>ONLINE</div>
-<div id="dash" class="stage"><div class="hero"><img class="av" src="/avatar" onerror="this.style.display='none';document.getElementById('orb').style.display='flex'"><div id="orb" class="orb" style="display:none">N</div>
-<div class="cap"><h1>NOVA</h1><div style="color:var(--dm)">Your Personal AI Agent</div><div class="wave" id="wave"></div></div>
-<div class="ctl"><div><button id="bTalk">🎤</button><label>Talk</label></div><div><button id="bStop">⏹</button><label>Stop</label></div><div><button id="bThink">🧠</button><label>Thinking</label></div><div><button id="bTools">⚙</button><label>Tools</label></div></div></div>
-<div class="info"><div class="panel"><h3>AGENT INFO</h3><p>Name : NOVA</p><p>Version : 1.0</p><p>Status : <span class="ok">Online</span></p><p>Memory : <span id="mc">0</span></p><p>Reminders : <span id="rc">0</span></p></div>
-<div class="panel"><h3>FEATURES</h3><p>✅ Natural Chat</p><p>✅ Voice Support</p><p>✅ Task Automation</p><p>✅ Smart Memory</p><p>✅ Web Search</p></div></div></div>
-<div id="view" class="view" style="display:none"></div></div>
-
-<div class="box chat"><header><span>Chat with NOVA</span><span id="clr" style="cursor:pointer;font-size:14px;color:var(--dm)">🗑 صاف</span></header><div id="log"></div>
-<div class="in"><input id="inp" placeholder="Type a message..." autocomplete="off"><button id="mic">🎙</button><button id="send">➤</button></div></div></div>
-
+:root{color-scheme:dark;--bg:#0b0f16;--surface:#111720;--surface2:#171f2b;--line:#263140;--text:#f2f5f8;--muted:#9ba8b7;--mint:#a8f0d2;--mint2:#72d7b4;--red:#ff8f91;--shadow:0 18px 50px #0003}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% -20%,#19352f 0,transparent 42%),var(--bg);color:var(--text);font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;min-height:100vh}button,input,textarea{font:inherit}button{color:inherit;cursor:pointer}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--mint);outline-offset:2px}.shell{min-height:100vh;display:grid;grid-template-columns:248px minmax(0,1fr);max-width:1600px;margin:auto;padding:18px;gap:18px}.sidebar,.main{border:1px solid var(--line);background:#10151de8;border-radius:22px;box-shadow:var(--shadow)}.sidebar{padding:18px;display:flex;flex-direction:column;gap:26px;height:calc(100vh - 36px);position:sticky;top:18px}.brand{display:flex;align-items:center;gap:12px}.brand-mark{width:42px;height:42px;border-radius:15px;background:linear-gradient(145deg,#c1ffe4,#5fcba7);color:#08251b;display:grid;place-items:center;font-size:22px;font-weight:900;box-shadow:0 7px 25px #78e7bb33}.brand strong{display:block;font-size:17px;letter-spacing:.18em}.brand small{color:var(--muted);font-size:11px;letter-spacing:.12em}.section-label{color:#758394;font-size:10px;font-weight:800;letter-spacing:.16em;margin:0 0 8px 10px}.nav{display:grid;gap:5px}.nav button,.sidebar-action{border:0;background:transparent;text-align:left;padding:11px 12px;border-radius:12px;color:#aeb8c5;display:flex;align-items:center;gap:12px}.nav button:hover,.nav button.active{background:#a8f0d211;color:var(--mint)}.nav .icon{width:20px;text-align:center;font-size:16px}.side-bottom{margin-top:auto}.status-card{background:#151d27;border:1px solid var(--line);padding:13px;border-radius:14px}.status-top{display:flex;align-items:center;gap:8px;font-size:12px;color:#c5d0dc}.pulse{width:8px;height:8px;border-radius:50%;background:#79e0ad;box-shadow:0 0 0 4px #79e0ad1a}.status-card p{color:var(--muted);font-size:11px;margin:7px 0 0}.sidebar-action{width:100%;margin-top:7px}.main{min-width:0;min-height:calc(100vh - 36px);display:flex;flex-direction:column;overflow:hidden}.topbar{height:72px;padding:0 26px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px}.eyebrow{font-size:11px;color:var(--muted);letter-spacing:.12em;text-transform:uppercase}.topbar h1{font-size:17px;margin:2px 0 0}.top-actions{display:flex;align-items:center;gap:9px}.round,.subtle{background:var(--surface2);border:1px solid var(--line);border-radius:11px;padding:9px 12px}.round{width:40px;height:40px;padding:0}.round:hover,.subtle:hover{border-color:#657485}.workspace{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:20px;padding:22px;flex:1;min-height:0}.chat-area{display:flex;flex-direction:column;min-width:0;min-height:65vh}.welcome{padding:35px 20px 24px;text-align:center}.orb{width:62px;height:62px;margin:0 auto 17px;border-radius:21px;display:grid;place-items:center;color:#0c251d;background:linear-gradient(145deg,#c0ffe3,#63cfaa);font-size:28px;box-shadow:0 0 55px #87ebc02b}.welcome h2{font-size:clamp(25px,3vw,36px);letter-spacing:-.04em;margin:0 0 8px}.welcome p{color:var(--muted);margin:0 auto;max-width:480px}.suggestions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;max-width:620px;margin:23px auto 0}.suggestion{background:#151c26;border:1px solid var(--line);color:#d7e0e9;text-align:left;padding:12px 14px;border-radius:13px;font-size:13px}.suggestion:hover{border-color:#72d7b477;background:#19251f}.messages{overflow:auto;flex:1;display:flex;flex-direction:column;gap:16px;padding:8px 4px 20px;scroll-behavior:smooth}.message{max-width:min(82%,720px);padding:13px 16px;border-radius:17px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}.message.user{align-self:flex-end;background:#c0f5dd;color:#10271f;border-bottom-right-radius:5px}.message.assistant{align-self:flex-start;background:#171f2a;border:1px solid #273342;border-bottom-left-radius:5px}.message .meta{font-size:10px;opacity:.65;margin-top:5px}.typing{color:var(--muted);font-size:13px;padding:8px}.composer-wrap{padding:10px 0 0}.composer{border:1px solid #344050;background:#141b25;border-radius:18px;padding:10px;display:flex;align-items:flex-end;gap:8px;box-shadow:0 10px 30px #0002}.composer textarea{resize:none;max-height:160px;min-height:26px;flex:1;background:transparent;border:0;color:var(--text);outline:0;padding:5px 7px}.composer textarea::placeholder{color:#8491a0}.icon-btn{width:38px;height:38px;border:0;background:transparent;border-radius:11px;color:var(--muted)}.icon-btn:hover{color:var(--mint);background:#fff08}.send{width:39px;height:39px;border:0;border-radius:12px;background:var(--mint);color:#0a2119;font-weight:900}.send:disabled{opacity:.5;cursor:wait}.composer-foot{display:flex;justify-content:space-between;padding:8px 4px 0;color:#7e8a98;font-size:10px}.toggle{display:flex;align-items:center;gap:7px}.toggle input{accent-color:var(--mint)}.right{display:flex;flex-direction:column;gap:13px}.card{background:#141b25;border:1px solid var(--line);border-radius:16px;padding:16px}.card h3{margin:0 0 12px;font-size:13px}.profile{display:flex;align-items:center;gap:12px}.avatar{width:42px;height:42px;border-radius:15px;background:#243a35;color:var(--mint);display:grid;place-items:center;font-weight:800}.profile strong{font-size:13px}.profile small{display:block;color:var(--muted);font-size:11px}.stat-row{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #ffffff0b;font-size:12px;color:var(--muted)}.stat-row:last-child{border:0;padding-bottom:0}.stat-row b{color:var(--text);font-weight:600}.quick{width:100%;background:#1b2430;border:1px solid #2a3544;border-radius:10px;text-align:left;padding:10px;margin-top:7px;font-size:12px}.quick:hover{border-color:#78d9b677}.view{padding:26px;max-width:900px;width:100%;margin:auto}.view h2{margin:0 0 5px;font-size:24px}.view-intro{color:var(--muted);margin:0 0 22px}.field{display:grid;gap:6px;margin:13px 0;color:#c3ccd5;font-size:12px}.field input,.field textarea,.field select{background:#0d131b;border:1px solid var(--line);border-radius:10px;padding:11px;color:var(--text);width:100%}.row{display:flex;gap:8px}.primary{background:var(--mint);border:0;color:#0c241b;padding:10px 14px;border-radius:10px;font-weight:700}.danger{color:var(--red)}.list-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 2px;border-bottom:1px solid var(--line)}.list-item span{overflow-wrap:anywhere}.list-item button{background:transparent;border:0;color:var(--muted)}.task-check{accent-color:var(--mint)}.empty{color:var(--muted);padding:20px 4px;font-size:13px}.toast{position:fixed;bottom:20px;left:50%;transform:translate(-50%,20px);background:#e5fff2;color:#103324;padding:10px 16px;border-radius:12px;opacity:0;pointer-events:none;transition:.2s;z-index:5}.toast.show{opacity:1;transform:translate(-50%,0)}
+@media(max-width:1100px){.workspace{grid-template-columns:minmax(0,1fr)}.right{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.chat-area{min-height:60vh}}
+@media(max-width:700px){.shell{display:block;padding:8px}.sidebar{height:auto;position:static;padding:11px;border-radius:17px;margin-bottom:8px;gap:10px}.brand{padding:2px 5px}.brand-mark{width:36px;height:36px}.nav{display:flex;overflow:auto;gap:3px}.section-label,.status-card,.sidebar-action{display:none}.nav button{white-space:nowrap;padding:9px 10px;font-size:12px}.nav .icon{width:auto}.main{min-height:calc(100vh - 100px);border-radius:17px}.topbar{height:62px;padding:0 15px}.workspace{padding:12px;gap:13px}.welcome{padding:30px 6px 20px}.suggestions{grid-template-columns:1fr}.message{max-width:92%}.right{grid-template-columns:1fr 1fr}.card{padding:12px}.composer{padding:7px}.composer-foot{font-size:9px}.view{padding:19px}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;transition-duration:.01ms!important}}
+</style>
+</head>
+<body>
+<div class="shell">
+<aside class="sidebar">
+  <div class="brand"><div class="brand-mark">✦</div><div><strong>NOVA</strong><small>PERSONAL AI</small></div></div>
+  <div><p class="section-label">WORKSPACE</p><nav class="nav" id="nav"></nav></div>
+  <div class="side-bottom"><div class="status-card"><div class="status-top"><i class="pulse"></i><span id="statusText">Ready when you are</span></div><p id="keyStatus">AI connection is configured on your server.</p></div><button class="sidebar-action" id="clearBtn">⌫ &nbsp; Clear conversation</button></div>
+</aside>
+<main class="main">
+  <header class="topbar"><div><div class="eyebrow">Your personal workspace</div><h1 id="pageTitle">New conversation</h1></div><div class="top-actions"><button class="round" id="themeBtn" title="Toggle appearance" aria-label="Toggle appearance">◐</button><button class="subtle" id="newChat">＋ <span>New chat</span></button></div></header>
+  <section class="workspace" id="workspace">
+    <div class="chat-area" id="chatArea"><div class="welcome" id="welcome"><div class="orb">✦</div><h2>What can I help with?</h2><p>Think, plan, learn, or create. Start with a question and we’ll take it from there.</p><div class="suggestions"><button class="suggestion">Help me plan my week</button><button class="suggestion">Explain a tricky idea simply</button><button class="suggestion">Brainstorm a project idea</button><button class="suggestion">Help me write something</button></div></div><div class="messages" id="messages" aria-live="polite"></div>
+      <div class="composer-wrap"><form class="composer" id="chatForm"><button class="icon-btn" type="button" id="micBtn" title="Use voice input" aria-label="Use voice input">🎙</button><textarea id="prompt" rows="1" placeholder="Message NOVA…" aria-label="Message NOVA"></textarea><button class="send" id="sendBtn" aria-label="Send message">↑</button></form><div class="composer-foot"><label class="toggle"><input type="checkbox" id="searchToggle"> Web search</label><span>Enter to send · Shift + Enter for a new line</span></div></div>
+    </div>
+    <aside class="right"><section class="card"><h3>Your assistant</h3><div class="profile"><div class="avatar">N</div><div><strong>NOVA</strong><small>Curious, useful, and on your side</small></div></div></section><section class="card"><h3>Workspace</h3><div class="stat-row"><span>Saved memories</span><b id="memoryCount">0</b></div><div class="stat-row"><span>Open tasks</span><b id="taskCount">0</b></div><div class="stat-row"><span>Saved notes</span><b id="noteCount">0</b></div></section><section class="card"><h3>Quick actions</h3><button class="quick" data-page="tasks">✓ &nbsp; Add a task</button><button class="quick" data-page="notes">✎ &nbsp; Write a note</button><button class="quick" data-page="memory">✦ &nbsp; Save a memory</button></section></aside>
+  </section>
+  <section class="view" id="view" hidden></section>
+</main></div><div class="toast" id="toast" role="status"></div>
 <script>
-var $=function(i){return document.getElementById(i)};
-function ld(k,d){try{return JSON.parse(localStorage.getItem(k))||d}catch(e){return d}}
-var KEYS=['nova_set','nova_hist','nova_mem','nova_rem','nova_notes','nova_todo','nova_sum'],st=null;
-function sv(k,v){localStorage.setItem(k,JSON.stringify(v));clearTimeout(st);st=setTimeout(function(){var o={};KEYS.forEach(function(x){o[x]=ld(x,null)});fetch('/api/data',{method:'POST',body:JSON.stringify(o)}).catch(function(){})},800)}
-var S=Object.assign({name:'',voice:true,model:'',lang:'ur-PK',mode:'assistant',theme:'blue',anim:true,search:true,brief:true,eleven:false,briefDay:''},ld('nova_set',{})),H=ld('nova_hist',[]),M=ld('nova_mem',[]),R=ld('nova_rem',[]),N=ld('nova_notes',[]),T=ld('nova_todo',[]),SUM=ld('nova_sum',''),deep=false,busy=false,rec=null,listening=false;
-function tm(){return new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}
-function esc(s){return String(s).replace(/[&<>]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;'}[c]})}
-// waveform
-for(var i=0;i<45;i++){var b=document.createElement('i');b.style.animationDelay=(i*0.04)+'s';$('wave').appendChild(b)}
-function wave(on){$('wave').className='wave'+(on?' act':'')}
-// nav
-var NAV=[['dash','🏠','Dashboard'],['ai','🤖','AI Assistant'],['notes','📝','Notes & To-Do'],['tools','🛠','Agent Tools'],['voice','🎙','Voice Control'],['set','⚙','Settings'],['about','❓','About']];
-NAV.forEach(function(n){var b=document.createElement('button');b.id='n_'+n[0];b.innerHTML=n[1]+' '+n[2];b.onclick=function(){show(n[0])};$('nav').appendChild(b)});
-function show(v){NAV.forEach(function(n){$('n_'+n[0]).className=n[0]==v?'on':''});
-$('dash').style.display=v=='dash'?'grid':'none';$('view').style.display=v=='dash'?'none':'block';if(v!='dash')$('view').innerHTML=VIEWS[v]();if(v!='dash'&&BIND[v])BIND[v]();counts()}
-function counts(){$('mc').textContent=M.length;$('rc').textContent=R.filter(function(r){return !r.done}).length}
-var VIEWS={
-ai:function(){return '<h2>🧠 Memory ('+M.length+')</h2><div class="in" style="margin:8px 0"><input id="mi" placeholder="کچھ یاد رکھوانا ہے؟"><button id="ma">➕</button></div>'+(M.map(function(m,i){return '<div class="item"><span>'+esc(m.text)+'</span><button class="btn" data-d="'+i+'">❌</button></div>'}).join('')||'<p>ابھی کوئی یادداشت نہیں۔</p>')+'<h2 style="margin-top:16px">⏰ Reminders</h2>'+(R.map(function(r,i){return '<div class="item"><span>'+(r.done?'✔ ':'')+esc(r.text)+' — '+new Date(r.at).toLocaleString()+'</span><button class="btn" data-r="'+i+'">❌</button></div>'}).join('')||'<p>کوئی reminder نہیں۔</p>')},
-notes:function(){return '<h2>✅ To-Do</h2><div class="in" style="margin:8px 0"><input id="ti" placeholder="نیا کام"><button id="ta">➕</button></div>'+(T.map(function(t,i){return '<div class="item"><span style="'+(t.done?'text-decoration:line-through;opacity:.6':'')+'"><input type="checkbox" style="width:auto" data-c="'+i+'" '+(t.done?'checked':'')+'>; '+esc(t.text)+'</span><button class="btn" data-t="'+i+'">❌</button></div>'}).join('')||'<p>کوئی کام نہیں۔</p>')+'<h2 style="margin-top:16px">📝 Notes</h2><textarea id="ni" rows="3" placeholder="نیا نوٹ"></textarea><button class="btn" id="na">محفوظ</button>'+N.map(function(n,i){return '<div class="item"><span>'+esc(n.text)+'<br><small style="color:var(--dm)">'+new Date(n.at).toLocaleString()+'</small></span><button class="btn" data-n="'+i+'">❌</button></div>'}).join('')},
-tools:function(){return '<h2>🧮 Calculator</h2><input id="ce" placeholder="مثلاً 12*(5+3)/2"><button class="btn" id="cb">حساب</button> <b id="cr"></b><h2 style="margin-top:14px">🕒 Date & Time</h2><p id="dt" style="font-size:20px"></p><h2 style="margin-top:14px">🔎 Web Search</h2><input id="se" placeholder="کیا تلاش کرنا ہے؟"><button class="btn" id="sb">Google</button><button class="btn" id="sd">DuckDuck
+'use strict';
+const $=id=>document.getElementById(id);
+const defaults={name:'',messages:[],memory:[],tasks:[],notes:[],search:false};
+let data=loadData(), busy=false, recognition=null;
+function loadData(){try{return Object.assign({},defaults,JSON.parse(localStorage.getItem('nova_workspace')||'{}'))}catch{return {...defaults}}}
+function save(){try{localStorage.setItem('nova_workspace',JSON.stringify(data))}catch{};clearTimeout(save.timer);save.timer=setTimeout(()=>fetch('/api/data',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)}).catch(()=>{}),250)}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function toast(msg){$('toast').textContent=msg;$('toast').classList.add('show');setTimeout(()=>$('toast').classList.remove('show'),2100)}
+const pages=[['chat','◉','Chat'],['memory','✦','Memory'],['tasks','✓','Tasks'],['notes','✎','Notes'],['settings','⚙','Settings']];
+let current='chat';
+pages.forEach(([id,icon,label])=>{const b=document.createElement('button');b.innerHTML='<span class="icon">'+icon+'</span>'+label;b.dataset.page=id;b.onclick=()=>showPage(id);$('nav').appendChild(b)});
+document.querySelectorAll('.quick').forEach(b=>b.onclick=()=>showPage(b.dataset.page));
+function updateCounts(){$('memoryCount').textContent=data.memory.length;$('taskCount').textContent=data.tasks.filter(t=>!t.done).length;$('noteCount').textContent=data.notes.length}
+function showPage(page){current=page;$('workspace').hidden=page!=='chat';$('view').hidden=page==='chat';$('pageTitle').textContent=pages.find(p=>p[0]===page)?.[2]||'NOVA';document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('active',b.dataset.page===page));if(page==='chat'){renderMessages();return}renderPage()}
+function renderMessages(){const box=$('messages');box.innerHTML='';data.messages.forEach(m=>{const el=document.createElement('div');el.className='message '+(m.role==='user'?'user':'assistant');el.innerHTML=esc(m.text)+'<div class="meta">'+(m.role==='user'?'You':'NOVA')+'</div>';box.appendChild(el)});$('welcome').hidden=data.messages.length>0;box.scrollTop=box.scrollHeight}
+function addMessage(role,text){data.messages.push({role,text});save();renderMessages()}
+function renderPage(){const v=$('view');let html='';if(current==='memory'){html='<h2>Memory</h2><p class="view-intro">Things NOVA can keep in mind during your conversations. Stored in this browser and on your local server.</p><form class="row" id="memoryForm"><input class="field-input" id="memoryInput" placeholder="Add a useful detail…" aria-label="New memory" style="flex:1;background:#0d131b;border:1px solid var(--line);border-radius:10px;padding:11px;color:var(--text)"><button class="primary">Save memory</button></form>'+listHtml(data.memory,'memory')}
+else if(current==='tasks'){html='<h2>Tasks</h2><p class="view-intro">A simple list for the things you want to get done.</p><form class="row" id="taskForm"><input id="taskInput" placeholder="What needs doing?" aria-label="New task" style="flex:1;background:#0d131b;border:1px solid var(--line);border-radius:10px;padding:11px;color:var(--text)"><button class="primary">Add task</button></form>'+ (data.tasks.length?data.tasks.map((t,i)=>'<div class="list-item"><label style="display:flex;align-items:center;gap:10px"><input class="task-check" type="checkbox" data-task="'+i+'" '+(t.done?'checked':'')+'><span style="'+(t.done?'text-decoration:line-through;color:var(--muted)':'')+'">'+esc(t.text)+'</span></label><button data-remove-task="'+i+'" aria-label="Delete task">×</button></div>').join(''):'<p class="empty">No tasks yet. Add one above.</p>')}
+else if(current==='notes'){html='<h2>Notes</h2><p class="view-intro">Keep snippets, thoughts, and ideas close at hand.</p><form id="noteForm"><label class="field"><span>New note</span><textarea id="noteInput" rows="4" placeholder="Write a note…"></textarea></label><button class="primary">Save note</button></form>'+listHtml(data.notes,'note')}
+else {html='<h2>Settings</h2><p class="view-intro">Make NOVA feel a little more like yours.</p><label class="field"><span>Your name (optional)</span><input id="nameInput" value="'+esc(data.name||'')+'" placeholder="What should NOVA call you?"></label><label class="field"><span>Default web search</span><select id="searchSetting"><option value="false" '+(!data.search?'selected':'')+'>Off</option><option value="true" '+(data.search?'selected':'')+'>On</option></select></label><button class="primary" id="saveSettings">Save settings</button><hr style="border:0;border-top:1px solid var(--line);margin:25px 0"><h3>Privacy & data</h3><p class="view-intro">Your API key stays on your server. Workspace data is stored in this browser and, when available, in nova-data.json on your server.</p><button class="subtle danger" id="eraseData">Delete all NOVA data</button>'}v.innerHTML=html;bindPage()}
+function listHtml(items,type){return items.length?items.map((item,i)=>'<div class="list-item"><span>'+esc(type==='memory'?item:item.text)+'</span><button data-remove="'+type+':'+i+'" aria-label="Delete item">×</button></div>').join(''):'<p class="empty">Nothing saved yet.</p>'}
+function bindPage(){if(current==='memory')$('memoryForm').onsubmit=e=>{e.preventDefault();const x=$('memoryInput').value.trim();if(x){data.memory.push(x);save();updateCounts();renderPage()}};
+if(current==='tasks'){$('taskForm').onsubmit=e=>{e.preventDefault();const x=$('taskInput').value.trim();if(x){data.tasks.push({text:x,done:false});save();updateCounts();renderPage()}};document.querySelectorAll('[data-task]').forEach(x=>x.onchange=()=>{data.tasks[Number(x.dataset.task)].done=x.checked;save();updateCounts();renderPage()});document.querySelectorAll('[data-remove-task]').forEach(x=>x.onclick=()=>{data.tasks.splice(Number(x.dataset.removeTask),1);save();updateCounts();renderPage()})}
+if(current==='notes')$('noteForm').onsubmit=e=>{e.preventDefault();const x=$('noteInput').value.trim();if(x){data.notes.unshift({text:x,created:new Date().toLocaleDateString()});save();updateCounts();renderPage()}};
+document.querySelectorAll('[data-remove]').forEach(x=>x.onclick=()=>{const [type,index]=x.dataset.remove.split(':');(type==='memory'?data.memory:data.notes).splice(Number(index),1);save();updateCounts();renderPage()});
+if(current==='settings'){$('saveSettings').onclick=()=>{data.name=$('nameInput').value.trim();data.search=$('searchSetting').value==='true';save();toast('Settings saved')};$('eraseData').onclick=()=>{if(confirm('Delete all memories, tasks, notes, and conversation history?')){data={...defaults};save();updateCounts();showPage('chat');toast('Your NOVA data was cleared')}}}}
+async function sendMessage(text){text=(text||$('prompt').value).trim();if(!text||busy)return;addMessage('user',text);$('prompt').value='';$('prompt').style.height='auto';busy=true;$('sendBtn').disabled=true;$('statusText').textContent='NOVA is thinking…';const typing=document.createElement('div');typing.className='typing';typing.textContent='NOVA is thinking…';$('messages').appendChild(typing);$('messages').scrollTop=$('messages').scrollHeight;try{const r=await fetch('/api/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({messages:data.messages,memory:data.memory,userName:data.name,search:$('searchToggle').checked})});const result=await r.json();typing.remove();if(!r.ok||result.error)throw new Error(result.error||'Could not reach NOVA.');addMessage('assistant',result.reply||'I did not receive a response.')}catch(e){typing.remove();addMessage('assistant','I could not connect: '+e.message)}finally{busy=false;$('sendBtn').disabled=false;$('statusText').textContent='Ready when you are';$('prompt').focus()}}
+$('chatForm').onsubmit=e=>{e.preventDefault();sendMessage()};$('prompt').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMessage()}};$('prompt').oninput=()=>{$('prompt').style.height='auto';$('prompt').style.height=Math.min($('prompt').scrollHeight,160)+'px'};
+document.querySelectorAll('.suggestion').forEach(b=>b.onclick=()=>sendMessage(b.textContent));$('newChat').onclick=()=>{data.messages=[];save();showPage('chat');$('prompt').focus()};$('clearBtn').onclick=()=>{if(confirm('Clear this conversation?')){data.messages=[];save();renderMessages();toast('Conversation cleared')}};$('searchToggle').checked=!!data.search;
+$('themeBtn').onclick=()=>{document.body.classList.toggle('light');if(document.body.classList.contains('light')){document.documentElement.style.setProperty('--bg','#edf2f2');document.documentElement.style.setProperty('--surface','#fff');document.documentElement.style.setProperty('--surface2','#f4f7f7');document.documentElement.style.setProperty('--line','#d8e0e3');document.documentElement.style.setProperty('--text','#17221f');document.documentElement.style.setProperty('--muted','#61716d')}else location.reload()};
+$('micBtn').onclick=()=>{const SR=window.SpeechRecognition||window.webkitSpeechRecognition;if(!SR){toast('Voice input is not supported in this browser');return}if(recognition){recognition.stop();recognition=null;$('micBtn').textContent='🎙';return}recognition=new SR();recognition.lang=/[\u0600-\u06FF]/.test(data.messages.at(-1)?.text||'')?'ur-PK':'en-US';recognition.onresult=e=>{$('prompt').value=e.results[0][0].transcript;$('prompt').dispatchEvent(new Event('input'))};recognition.onend=()=>{$('micBtn').textContent='🎙';recognition=null};recognition.onerror=()=>toast('Could not hear that. Please try again.');$('micBtn').textContent='■';recognition.start()};
+$('searchToggle').onchange=()=>{data.search=$('searchToggle').checked;save()};updateCounts();renderMessages();showPage('chat');
+// Import existing NOVA data once when this browser has no local workspace yet.
+if(!localStorage.getItem('nova_workspace'))fetch('/api/data').then(r=>r.ok?r.json():{}).then(saved=>{if(saved&&Object.keys(saved).length){const old=saved;data.messages=Array.isArray(old.nova_hist)?old.nova_hist:[];data.memory=Array.isArray(old.nova_mem)?old.nova_mem.map(x=>typeof x==='string'?x:x.text).filter(Boolean):[];data.tasks=Array.isArray(old.nova_todo)?old.nova_todo.map(x=>typeof x==='string'?{text:x,done:false}:x):[];data.notes=Array.isArray(old.nova_notes)?old.nova_notes.map(x=>typeof x==='string'?{text:x}:x):[];save();updateCounts();renderMessages()}}).catch(()=>{});
+</script></body></html>`;
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    if (req.method === 'POST' && url.pathname === '/api/login') {
+      const body = await readJson(req);
+      if (PASSWORD && body.password === PASSWORD) {
+        const token = crypto.randomBytes(24).toString('hex');
+        sessions.add(token);
+        res.setHeader('set-cookie', `nova=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`);
+        return sendJson(res, 200, { ok: true });
+      }
+      return sendJson(res, 401, { error: 'Incorrect password' });
+    }
+    if (!isAuthorized(req)) {
+      if (url.pathname.startsWith('/api/')) return sendJson(res, 401, { error: 'Please sign in' });
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(LOGIN_HTML);
+    }
+    if (req.method === 'GET' && url.pathname === '/api/data') return sendJson(res, 200, readSavedData());
+    if (req.method === 'POST' && url.pathname === '/api/data') {
+      const body = await readJson(req);
+      fs.writeFileSync(DATA_FILE, JSON.stringify(body, null, 2), { mode: 0o600 });
+      return sendJson(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/chat') return sendJson(res, 200, await askNova(await readJson(req)));
+    if (req.method === 'GET' && url.pathname === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+      return res.end(HTML);
+    }
+    sendJson(res, 404, { error: 'Not found' });
+  } catch (error) {
+    if (!res.headersSent) sendJson(res, 500, { error: error.message || 'Unexpected server error' });
+    else res.end();
+  }
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`NOVA is running at http://localhost:${PORT}`);
+  if (!API_KEY) console.warn('Set ANTHROPIC_API_KEY to enable AI chat.');
+  if (!PASSWORD) console.warn('Set NOVA_PASSWORD before exposing this app beyond your computer.');
+});
