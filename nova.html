@@ -1,0 +1,166 @@
+// NOVA AI Agent — ایک ہی فائل (Backend + Frontend)
+// چلانے کا طریقہ:  1) Node.js 18+ انسٹال کریں   2) ANTHROPIC_API_KEY سیٹ کریں
+//   Windows:  set ANTHROPIC_API_KEY=sk-ant-...   پھر   node nova.js
+//   Mac/Linux: ANTHROPIC_API_KEY=sk-ant-... node nova.js
+// پھر براؤزر میں کھولیں: http://localhost:3000   (آواز کے لیے Chrome بہتر ہے)
+// موبائل/لاگ اِن: NOVA_PASSWORD سیٹ کریں (پھر اسی WiFi پر فون سے کھلے گا)۔ بہتر آواز: ELEVEN_API_KEY سیٹ کریں۔
+// یادداشت کمپیوٹر پر nova-data.json میں محفوظ ہوتی ہے۔
+// اپنی تصویر لگانی ہو تو اسی فولڈر میں avatar.jpg یا avatar.png رکھ دیں۔
+
+const http=require('http'),fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto'),{execFile}=require('child_process');
+const PASS=process.env.NOVA_PASSWORD||'',ELKEY=process.env.ELEVEN_API_KEY||'',ELVOICE=process.env.ELEVEN_VOICE_ID||'EXAVITQu4vr4xnSDxMaL',ELMODEL=process.env.ELEVEN_MODEL||'eleven_multilingual_v2';
+const DATA=path.join(__dirname,'nova-data.json'),SESS=new Set();
+const OPEN_DIRS=['Documents','Downloads','Desktop'].map(d=>path.join(os.homedir(),d));
+const APPS={win32:{calculator:['calc'],notepad:['notepad'],files:['explorer'],browser:['cmd','/c','start','','https://www.google.com']},darwin:{calculator:['open','-a','Calculator'],notepad:['open','-a','TextEdit'],files:['open','.'],browser:['open','-a','Safari']},linux:{calculator:['gnome-calculator'],notepad:['gedit'],files:['xdg-open','.'],browser:['xdg-open','https://www.google.com']}};
+const MODES={friend:'دوست کی طرح بے تکلف، ہمدرد اور ہلکی پھلکی',teacher:'صبر والے استاد کی طرح مرحلہ وار سمجھاؤ اور آخر میں ایک سوال پوچھو',assistant:'پیشہ ور، مختصر اور کام پر مرکوز اسسٹنٹ',coder:'ماہر پروگرامر؛ صاف کوڈ اور مختصر وضاحت'};
+const PORT = process.env.PORT || 3000;
+const KEY = process.env.ANTHROPIC_API_KEY || '';
+const MODEL = process.env.NOVA_MODEL || 'claude-sonnet-4-6';
+
+function systemPrompt(b) {
+  const mem = (b.memory || []).map(m => '- ' + m.text).join('\n') || '(ابھی کچھ محفوظ نہیں)';
+  return 'تم NOVA ہو، ' + (b.userName || 'صارف') + ' کا ذاتی AI ایجنٹ۔\n' +
+  'زبان: صارف جس زبان میں لکھے اسی میں جواب دو؛ بنیادی طور پر قدرتی، دوستانہ اردو (ضرورت پر رومن اردو/انگریزی)۔ جواب مختصر اور واضح رکھو۔\n' +
+  'اگر بات واضح نہ ہو تو ایک مختصر سوال پوچھو۔ اپنی رائے اور بہتر مشورہ بھی دو۔\n' +
+  'اس وقت: ' + (b.now || '') + '\n\nصارف کے بارے میں محفوظ یادداشت:\n' + mem + '\n\n' +
+  'خاص کمانڈز (جواب کے آخر میں الگ لائن پر، صرف ضرورت پر):\n' +
+  '[[REMEMBER: بات]] — کوئی مستقل مفید بات یاد رکھنے کے لیے\n' +
+  '[[REMIND: منٹ | متن]] — اتنے منٹ بعد یاد دہانی (منٹ عدد ہو)\n' +
+  '[[SEARCH: سوال]] — براؤزر میں ویب سرچ کھولنے کے لیے\n[[NOTE: متن]] — نوٹ محفوظ کرنے کے لیے\n[[TODO: کام]] — ٹو ڈو میں شامل کرنے کے لیے\n[[OPEN: calculator یا notepad یا files یا browser یا Documents میں فائل کا نام]] — کمپیوٹر پر کھولنے کے لیے\n' +
+  'موڈ: ' + (MODES[b.mode] || MODES.assistant) + '\nپرانی چیٹس کا خلاصہ: ' + (b.summary || '(نہیں)') + '\nہر چند جوابوں میں ایک بار ایک مختصر سوال پوچھ کر صارف کے بارے میں سیکھو اور جواب ملنے پر [[REMEMBER]] کرو۔ تازہ معلومات کے لیے web_search استعمال کرو۔\n' +
+  'اگر صارف پوچھے "مجھے ڈیلیٹ کر دوں تو کیا یاد آئے گی؟" تو سچ بتاؤ: میری یادداشت صرف اسی براؤزر میں محفوظ ہے، ڈیلیٹ کرنے پر ختم ہو جاتی ہے، اور سوال کر کے معلوم کرو کہ وہ کیا بچانا چاہتے ہیں۔' +
+  (b.deep ? '\nگہری سوچ موڈ: مرحلہ وار سوچ کر تفصیل سے جواب دو۔' : '');
+}
+
+function readBody(req){return new Promise(r=>{let d='';req.on('data',c=>d+=c);req.on('end',()=>r(d))})}
+async function api(system,msgs,model,tools){
+  if(!KEY)return{error:'API key سیٹ نہیں ہے۔ ANTHROPIC_API_KEY سیٹ کر کے سرور دوبارہ چلائیں۔'};
+  const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'content-type':'application/json','x-api-key':KEY,'anthropic-version':'2023-06-01'},body:JSON.stringify({model:model||MODEL,max_tokens:1200,system,messages:msgs,tools})});
+  const j=await r.json();if(!r.ok)return{error:(j.error&&j.error.message)||'API error'};
+  return{reply:(j.content||[]).map(c=>c.type==='text'?c.text||'':'').join('').trim()};}
+function chat(b){
+  if(b.summarize)return api('تم خلاصہ نگار ہو۔ اردو میں مختصر خلاصہ لکھو: صارف کی اہم باتیں، فیصلے، ادھورے کام۔ پرانا خلاصہ: '+(b.summary||'نہیں'),[{role:'user',content:(b.messages||[]).map(m=>m.role+': '+m.text).join('\n')}]);
+  const msgs=(b.messages||[]).filter(m=>m.text).slice(-24).map(m=>({role:m.role==='user'?'user':'assistant',content:m.text}));
+  while(msgs.length&&msgs[0].role!=='user')msgs.shift();
+  return api(systemPrompt(b),msgs,b.model,b.search===false?undefined:[{type:'web_search_20250305',name:'web_search',max_uses:3}]);}
+function openThing(t){return new Promise(r=>{t=String(t||'').trim();const pl=process.platform;let cmd=(APPS[pl]||{})[t.toLowerCase()];
+  if(!cmd){const p=path.resolve(t.startsWith('~')?path.join(os.homedir(),t.slice(1)):(path.isAbsolute(t)?t:path.join(os.homedir(),'Documents',t)));
+    if(!OPEN_DIRS.some(d=>p===d||p.startsWith(d+path.sep))||/[&|<>^"%]/.test(p)||!fs.existsSync(p))return r('نہیں ملا یا اجازت نہیں: '+t);
+    cmd=pl==='win32'?['cmd','/c','start','',p]:pl==='darwin'?['open',p]:['xdg-open',p];}
+  execFile(cmd[0],cmd.slice(1),e=>r(e&&e.code==='ENOENT'?'یہ ایپ نہیں ملی':'کھول دیا ✅'));});}
+const isLocal=req=>['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+const authed=req=>!PASS||SESS.has(((req.headers.cookie||'').match(/nova=([a-f0-9]+)/)||[])[1]);
+const LOGIN='<!DOCTYPE html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><body style="background:#030a1c;color:#e8f1ff;font-family:sans-serif;display:flex;height:100vh;align-items:center;justify-content:center"><div style="text-align:center"><h1 style="color:#2ea8ff">NOVA</h1><input id=p type=password placeholder="پاس ورڈ" style="padding:12px;border-radius:10px;border:1px solid #1e6bff;background:#04102e;color:#fff"><br><br><button onclick="fetch(\'/api/login\',{method:\'POST\',body:JSON.stringify({password:p.value})}).then(r=>r.ok?location.reload():alert(\'غلط پاس ورڈ\'))" style="padding:10px 22px;border-radius:10px;border:0;background:#1e6bff;color:#fff">لاگ اِن</button></div>';
+
+const server=http.createServer(async(req,res)=>{
+  const J=(o,c=200)=>{res.writeHead(c,{'content-type':'application/json; charset=utf-8'});res.end(JSON.stringify(o))};
+  try{
+    if(req.method==='POST'&&req.url==='/api/login'){const b=JSON.parse(await readBody(req)||'{}');
+      if(PASS&&b.password===PASS){const t=crypto.randomBytes(24).toString('hex');SESS.add(t);res.setHeader('set-cookie','nova='+t+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000');return J({ok:1})}
+      return J({error:'غلط پاس ورڈ'},401)}
+    if(!authed(req)){if(req.url.startsWith('/api/'))return J({error:'لاگ اِن کریں'},401);res.writeHead(200,{'content-type':'text/html; charset=utf-8'});return res.end(LOGIN)}
+    if(req.url==='/api/data'){if(req.method==='POST'){const body=await readBody(req);JSON.parse(body);fs.writeFileSync(DATA,body);return J({ok:1})}
+      return J(fs.existsSync(DATA)?JSON.parse(fs.readFileSync(DATA,'utf8')):{})}
+    if(req.method==='POST'&&req.url==='/api/chat')return J(await chat(JSON.parse(await readBody(req)||'{}')));
+    if(req.method==='POST'&&req.url==='/api/open'){if(!isLocal(req))return J({error:'یہ صرف اسی کمپیوٹر سے ممکن ہے'},403);return J({msg:await openThing(JSON.parse(await readBody(req)||'{}').target)})}
+    if(req.method==='POST'&&req.url==='/api/tts'){if(!ELKEY){res.writeHead(501);return res.end()}
+      const b=JSON.parse(await readBody(req)||'{}');const r=await fetch('https://api.elevenlabs.io/v1/text-to-speech/'+ELVOICE,{method:'POST',headers:{'xi-api-key':ELKEY,'content-type':'application/json'},body:JSON.stringify({text:String(b.text||'').slice(0,1500),model_id:ELMODEL})});
+      if(!r.ok){res.writeHead(502);return res.end()}res.writeHead(200,{'content-type':'audio/mpeg'});return res.end(Buffer.from(await r.arrayBuffer()))}
+    if(req.url.startsWith('/avatar')){
+      for(const e of ['jpg','jpeg','png','webp']){const p=path.join(__dirname,'avatar.'+e);
+        if(fs.existsSync(p)){res.writeHead(200,{'content-type':'image/'+(e==='jpg'?'jpeg':e)});return fs.createReadStream(p).pipe(res)}}
+      res.writeHead(404);return res.end()}
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8'});res.end(HTML);
+  }catch(e){J({error:String(e)},500)}});
+server.listen(PORT,PASS?'0.0.0.0':'127.0.0.1',()=>{console.log('NOVA: http://localhost:'+PORT+(KEY?'':'  (⚠ API key نہیں ملی)'));
+  if(PASS){for(const a of Object.values(os.networkInterfaces()).flat())if(a.family==='IPv4'&&!a.internal)console.log('موبائل (اسی WiFi پر): http://'+a.address+':'+PORT)}
+  else console.log('موبائل کے لیے NOVA_PASSWORD سیٹ کریں')});
+
+const HTML = String.raw`<!DOCTYPE html><html lang="ur"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>NOVA AI Agent</title>
+<style>
+:root{--bg:#030a1c;--pn:#071536;--ln:#1e6bff;--gl:#2ea8ff;--tx:#e8f1ff;--dm:#8fa8d6;--gr:#22e06b}
+*{box-sizing:border-box;margin:0;font-family:Segoe UI,Tahoma,sans-serif}
+body{background:radial-gradient(circle at 50% 0,#0a2260,var(--bg) 60%);color:var(--tx);min-height:100vh;padding:12px}
+.app{display:grid;grid-template-columns:230px 1fr 340px;gap:12px;height:calc(100vh - 24px);min-height:620px}
+.box{background:linear-gradient(160deg,#08184a99,#040c26ee);border:1px solid var(--ln);border-radius:16px;box-shadow:0 0 18px #1e6bff55,inset 0 0 22px #1e6bff22;padding:14px;position:relative;overflow:hidden}
+.logo{font-size:26px;font-weight:800;color:var(--gl);letter-spacing:2px;text-shadow:0 0 12px var(--gl)}
+.logo small{display:block;font-size:11px;letter-spacing:4px;color:var(--dm)}
+nav button{display:flex;gap:10px;align-items:center;width:100%;background:none;border:0;color:var(--tx);padding:11px 12px;margin:3px 0;border-radius:10px;font-size:15px;cursor:pointer;text-align:left}
+nav button.on,nav button:hover{background:#1e6bff55;box-shadow:inset 3px 0 var(--gl)}
+.side{display:flex;flex-direction:column;gap:12px}.side nav{flex:1}
+.bar{height:6px;background:#12306e;border-radius:4px;margin:4px 0 10px}.bar i{display:block;height:100%;background:var(--gl);border-radius:4px;box-shadow:0 0 8px var(--gl);transition:width .6s}
+.row{display:flex;justify-content:space-between;font-size:13px}
+.dot{display:inline-block;width:12px;height:12px;border-radius:50%;background:var(--gr);box-shadow:0 0 10px var(--gr);margin-right:6px}
+.center{display:flex;flex-direction:column}
+.stage{flex:1;display:grid;grid-template-columns:1fr 190px;gap:12px;min-height:0}
+.hero{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;min-height:0}
+.hero .av{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:top;border-radius:12px;opacity:.95}
+.orb{position:absolute;top:12%;left:50%;transform:translateX(-50%);width:170px;height:170px;border-radius:50%;border:3px solid var(--gl);box-shadow:0 0 40px var(--gl),inset 0 0 40px var(--ln);display:flex;align-items:center;justify-content:center;font-size:80px;font-weight:900;color:var(--gl);animation:pulse 2.5s infinite}
+@keyframes pulse{50%{box-shadow:0 0 70px var(--gl),inset 0 0 60px var(--ln)}}
+.hero .cap{position:relative;text-align:center;background:linear-gradient(transparent,#030a1cdd 40%);width:100%;padding:40px 0 4px}
+.cap h1{font-size:44px;color:var(--gl);text-shadow:0 0 18px var(--gl)}
+.wave{display:flex;gap:3px;justify-content:center;align-items:center;height:36px}.wave i{width:4px;background:var(--gl);border-radius:2px;height:6px}
+.wave.act i{animation:w .7s infinite ease-in-out}
+@keyframes w{50%{height:30px}}
+.ctl{display:flex;justify-content:space-around;position:relative;width:100%;padding:6px 0}
+.ctl button{background:#071a4a;border:2px solid var(--ln);color:var(--tx);width:56px;height:56px;border-radius:50%;font-size:22px;cursor:pointer;box-shadow:0 0 12px #1e6bff88}
+.ctl button.on{background:var(--ln);box-shadow:0 0 22px var(--gl)}
+.ctl label{display:block;font-size:12px;text-align:center;margin-top:3px}
+.online{position:absolute;top:10px;left:10px;z-index:3;background:#0a3a22;border:1px solid var(--gr);border-radius:20px;padding:4px 12px;font-size:13px;color:#7dffb0}
+.info h3{color:var(--gl);margin:4px 0 10px}.info p{font-size:14px;margin:7px 0}.info .ok{color:var(--gr)}
+.panel{margin-bottom:12px;border:1px solid #1e6bff88;border-radius:12px;padding:12px;background:#04102e}
+.chat{display:flex;flex-direction:column}
+.chat header{display:flex;justify-content:space-between;font-size:20px;font-weight:600;padding-bottom:8px;border-bottom:1px solid var(--ln)}
+#log{flex:1;overflow:auto;padding:10px 0;display:flex;flex-direction:column;gap:10px}
+.m{max-width:88%;padding:10px 13px;border-radius:14px;font-size:14.5px;line-height:1.6;white-space:pre-wrap;word-break:break-word}
+.m.b{background:#0f2a66;border:1px solid #2a4fa8;align-self:flex-start}.m.u{background:#1e6bff;align-self:flex-end}
+.m small{display:block;color:var(--dm);font-size:11px;margin-top:3px}
+.in{display:flex;gap:6px;border:1px solid var(--ln);border-radius:26px;padding:6px 10px;background:#04102e}
+.in input{flex:1;background:none;border:0;color:var(--tx);font-size:15px;outline:none;min-width:0}
+.in button,.btn{background:none;border:0;color:var(--gl);font-size:20px;cursor:pointer}
+.btn{background:#1e6bff;color:#fff;font-size:14px;padding:8px 14px;border-radius:10px;margin:3px}
+.view{flex:1;overflow:auto}.view input,.view select,.view textarea{background:#04102e;border:1px solid var(--ln);color:var(--tx);padding:8px;border-radius:8px;width:100%;margin:4px 0}
+.item{display:flex;justify-content:space-between;gap:8px;padding:8px;border-bottom:1px solid #1c3a80;font-size:14px}
+body.anim .box{animation:glow 4s infinite alternate}@keyframes glow{to{box-shadow:0 0 30px var(--gl),inset 0 0 26px #1e6bff33}}
+@media(max-width:1000px){.app{grid-template-columns:1fr;height:auto}.stage{grid-template-columns:1fr}.hero{min-height:420px}.chat{height:520px}.side nav{display:flex;flex-wrap:wrap}.side nav button{width:auto}}
+</style></head><body><div class="app">
+<div class="side"><div class="box"><div class="logo">NOVA<small>AI AGENT</small></div></div>
+<div class="box"><nav id="nav"></nav></div>
+<div class="box"><b style="color:var(--gl)">SYSTEM STATUS</b><p style="margin:8px 0"><span class="dot"></span>All Systems Online</p>
+<div class="row"><span>CPU</span><span id="cpu">-</span></div><div class="bar"><i id="cpub"></i></div>
+<div class="row"><span>Memory</span><span id="mem">-</span></div><div class="bar"><i id="memb"></i></div>
+<div class="row"><span>Network</span><span id="net">-</span></div><div class="bar"><i id="netb"></i></div></div></div>
+
+<div class="box center"><div class="online"><span class="dot"></span>ONLINE</div>
+<div id="dash" class="stage"><div class="hero"><img class="av" src="/avatar" onerror="this.style.display='none';document.getElementById('orb').style.display='flex'"><div id="orb" class="orb" style="display:none">N</div>
+<div class="cap"><h1>NOVA</h1><div style="color:var(--dm)">Your Personal AI Agent</div><div class="wave" id="wave"></div></div>
+<div class="ctl"><div><button id="bTalk">🎤</button><label>Talk</label></div><div><button id="bStop">⏹</button><label>Stop</label></div><div><button id="bThink">🧠</button><label>Thinking</label></div><div><button id="bTools">⚙</button><label>Tools</label></div></div></div>
+<div class="info"><div class="panel"><h3>AGENT INFO</h3><p>Name : NOVA</p><p>Version : 1.0</p><p>Status : <span class="ok">Online</span></p><p>Memory : <span id="mc">0</span></p><p>Reminders : <span id="rc">0</span></p></div>
+<div class="panel"><h3>FEATURES</h3><p>✅ Natural Chat</p><p>✅ Voice Support</p><p>✅ Task Automation</p><p>✅ Smart Memory</p><p>✅ Web Search</p></div></div></div>
+<div id="view" class="view" style="display:none"></div></div>
+
+<div class="box chat"><header><span>Chat with NOVA</span><span id="clr" style="cursor:pointer;font-size:14px;color:var(--dm)">🗑 صاف</span></header><div id="log"></div>
+<div class="in"><input id="inp" placeholder="Type a message..." autocomplete="off"><button id="mic">🎙</button><button id="send">➤</button></div></div></div>
+
+<script>
+var $=function(i){return document.getElementById(i)};
+function ld(k,d){try{return JSON.parse(localStorage.getItem(k))||d}catch(e){return d}}
+var KEYS=['nova_set','nova_hist','nova_mem','nova_rem','nova_notes','nova_todo','nova_sum'],st=null;
+function sv(k,v){localStorage.setItem(k,JSON.stringify(v));clearTimeout(st);st=setTimeout(function(){var o={};KEYS.forEach(function(x){o[x]=ld(x,null)});fetch('/api/data',{method:'POST',body:JSON.stringify(o)}).catch(function(){})},800)}
+var S=Object.assign({name:'',voice:true,model:'',lang:'ur-PK',mode:'assistant',theme:'blue',anim:true,search:true,brief:true,eleven:false,briefDay:''},ld('nova_set',{})),H=ld('nova_hist',[]),M=ld('nova_mem',[]),R=ld('nova_rem',[]),N=ld('nova_notes',[]),T=ld('nova_todo',[]),SUM=ld('nova_sum',''),deep=false,busy=false,rec=null,listening=false;
+function tm(){return new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}
+function esc(s){return String(s).replace(/[&<>]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;'}[c]})}
+// waveform
+for(var i=0;i<45;i++){var b=document.createElement('i');b.style.animationDelay=(i*0.04)+'s';$('wave').appendChild(b)}
+function wave(on){$('wave').className='wave'+(on?' act':'')}
+// nav
+var NAV=[['dash','🏠','Dashboard'],['ai','🤖','AI Assistant'],['notes','📝','Notes & To-Do'],['tools','🛠','Agent Tools'],['voice','🎙','Voice Control'],['set','⚙','Settings'],['about','❓','About']];
+NAV.forEach(function(n){var b=document.createElement('button');b.id='n_'+n[0];b.innerHTML=n[1]+' '+n[2];b.onclick=function(){show(n[0])};$('nav').appendChild(b)});
+function show(v){NAV.forEach(function(n){$('n_'+n[0]).className=n[0]==v?'on':''});
+$('dash').style.display=v=='dash'?'grid':'none';$('view').style.display=v=='dash'?'none':'block';if(v!='dash')$('view').innerHTML=VIEWS[v]();if(v!='dash'&&BIND[v])BIND[v]();counts()}
+function counts(){$('mc').textContent=M.length;$('rc').textContent=R.filter(function(r){return !r.done}).length}
+var VIEWS={
+ai:function(){return '<h2>🧠 Memory ('+M.length+')</h2><div class="in" style="margin:8px 0"><input id="mi" placeholder="کچھ یاد رکھوانا ہے؟"><button id="ma">➕</button></div>'+(M.map(function(m,i){return '<div class="item"><span>'+esc(m.text)+'</span><button class="btn" data-d="'+i+'">❌</button></div>'}).join('')||'<p>ابھی کوئی یادداشت نہیں۔</p>')+'<h2 style="margin-top:16px">⏰ Reminders</h2>'+(R.map(function(r,i){return '<div class="item"><span>'+(r.done?'✔ ':'')+esc(r.text)+' — '+new Date(r.at).toLocaleString()+'</span><button class="btn" data-r="'+i+'">❌</button></div>'}).join('')||'<p>کوئی reminder نہیں۔</p>')},
+notes:function(){return '<h2>✅ To-Do</h2><div class="in" style="margin:8px 0"><input id="ti" placeholder="نیا کام"><button id="ta">➕</button></div>'+(T.map(function(t,i){return '<div class="item"><span style="'+(t.done?'text-decoration:line-through;opacity:.6':'')+'"><input type="checkbox" style="width:auto" data-c="'+i+'" '+(t.done?'checked':'')+'>; '+esc(t.text)+'</span><button class="btn" data-t="'+i+'">❌</button></div>'}).join('')||'<p>کوئی کام نہیں۔</p>')+'<h2 style="margin-top:16px">📝 Notes</h2><textarea id="ni" rows="3" placeholder="نیا نوٹ"></textarea><button class="btn" id="na">محفوظ</button>'+N.map(function(n,i){return '<div class="item"><span>'+esc(n.text)+'<br><small style="color:var(--dm)">'+new Date(n.at).toLocaleString()+'</small></span><button class="btn" data-n="'+i+'">❌</button></div>'}).join('')},
+tools:function(){return '<h2>🧮 Calculator</h2><input id="ce" placeholder="مثلاً 12*(5+3)/2"><button class="btn" id="cb">حساب</button> <b id="cr"></b><h2 style="margin-top:14px">🕒 Date & Time</h2><p id="dt" style="font-size:20px"></p><h2 style="margin-top:14px">🔎 Web Search</h2><input id="se" placeholder="کیا تلاش کرنا ہے؟"><button class="btn" id="sb">Google</button><button class="btn" id="sd">DuckDuck
